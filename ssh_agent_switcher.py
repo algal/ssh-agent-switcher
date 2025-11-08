@@ -238,15 +238,13 @@ def run_server(args) -> None:
     old_umask = os.umask(0o177)
     
     try:
-        # Remove the socket file if it already exists
-        try:
-            os.unlink(args.socketPath)
-        except OSError:
-            if os.path.exists(args.socketPath):
-                raise
-
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(args.socketPath)
+        try:
+            server.bind(args.socketPath)
+        except OSError as err:
+            server.close()
+            logging.error(f"Failed to bind to {args.socketPath}: {err}")
+            sys.exit(1)
         server.listen(5)
         logging.info(f"Listening on {args.socketPath}")
         
