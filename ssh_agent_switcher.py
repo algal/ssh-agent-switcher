@@ -4,9 +4,6 @@ ssh-agent-switcher serves a Unix domain socket that proxies connections to any v
 socket provided by sshd.
 """
 
-import argparse
-import textwrap
-import shutil
 import errno
 import logging
 import os
@@ -15,7 +12,10 @@ import socket
 import stat
 import sys
 import threading
-from typing import Optional, List, Tuple
+import argparse
+import textwrap
+import shutil
+from typing import Optional
 
 
 def default_socket_path() -> str:
@@ -26,24 +26,36 @@ def default_socket_path() -> str:
     return f"/tmp/ssh-agent.{user}"
 
 
+def default_agents_dirs() -> str:
+    """Computes default search locations for forwarded SSH agent sockets."""
+    home = os.environ.get("HOME", "")
+    if not home:
+        return "/tmp"
+    return f"{home}/.ssh/agent:/tmp"
+
+
 def find_agent_socket_subdir(dir_path: str) -> Optional[socket.socket]:
     """
     Scans the contents of "dir", which should point to a session directory created by sshd,
-    looks for a valid "agent.*" socket, opens it, and returns the connection to the agent.
+    looks for a valid socket, opens it, and returns the connection to the agent.
 
     This tries all possible files in search for a socket and only returns an error if no valid
     and alive candidate can be found.
     """
     try:
         entries = os.listdir(dir_path)
-    except OSError as err:
+    except OSError:
         return None
 
     for entry in entries:
         path = os.path.join(dir_path, entry)
 
-        if not entry.startswith("agent."):
-            logging.info(f"Ignoring {path}: does not start with 'agent.'")
+        is_pre_openssh = entry.startswith("agent.")
+        is_openssh_101 = ".sshd." in entry
+        if not is_pre_openssh and not is_openssh_101:
+            logging.info(
+                f"Ignoring {path}: does not start with 'agent.' or does not contain '.sshd.'"
+            )
             continue
 
         try:
@@ -69,7 +81,7 @@ def find_agent_socket_subdir(dir_path: str) -> Optional[socket.socket]:
     return None
 
 
-def find_agent_socket(dir_path: str) -> Optional[socket.socket]:
+def find_agent_socket_in_shared_dir(dir_path: str) -> Optional[socket.socket]:
     """
     Scans the contents of "dir", which should point to the directory where
     sshd places the session directories for forwarded agents, looks for a valid connection to
@@ -80,7 +92,7 @@ def find_agent_socket(dir_path: str) -> Optional[socket.socket]:
     """
     try:
         entries = os.listdir(dir_path)
-    except OSError as err:
+    except OSError:
         return None
 
     # The sorting is unnecessary but it helps with testing certain conditions.
@@ -114,6 +126,28 @@ def find_agent_socket(dir_path: str) -> Optional[socket.socket]:
         if agent is not None:
             return agent
         logging.info(f"Ignoring {path}: no socket in directory")
+
+    return None
+
+
+def find_agent_socket(dirs_list: str) -> Optional[socket.socket]:
+    """
+    Takes a colon-separated list of directories and looks for a valid connection to an agent.
+    """
+    home = os.environ.get("HOME", "")
+    for dir_path in dirs_list.split(":"):
+        dir_path = dir_path.strip()
+        if not dir_path:
+            continue
+
+        if home and dir_path.startswith(home):
+            agent = find_agent_socket_subdir(dir_path)
+            if agent is not None:
+                return agent
+
+        agent = find_agent_socket_in_shared_dir(dir_path)
+        if agent is not None:
+            return agent
 
     return None
 
@@ -166,7 +200,7 @@ def proxy_connection(client: socket.socket, agent: socket.socket) -> Optional[Ex
     return None
 
 
-def handle_connection(client: socket.socket, agents_dir: str) -> None:
+def handle_connection(client: socket.socket, agents_dirs: str) -> None:
     """
     Receives a connection from the client, looks for an sshd serving an agent,
     and proxies the connection to it.
@@ -174,7 +208,7 @@ def handle_connection(client: socket.socket, agents_dir: str) -> None:
     logging.info("Accepted client connection")
     
     try:
-        agent = find_agent_socket(agents_dir)
+        agent = find_agent_socket(agents_dirs)
         if agent is None:
             logging.info("Dropping connection: agent not found")
             client.close()
@@ -213,9 +247,9 @@ def setup_signals(socket_path: str) -> None:
     signal.signal(signal.SIGTERM, cleanup_handler)
 
 
-def connection_handler_thread(client: socket.socket, agents_dir: str) -> None:
+def connection_handler_thread(client: socket.socket, agents_dirs: str) -> None:
     """Thread function to handle a client connection."""
-    handle_connection(client, agents_dir)
+    handle_connection(client, agents_dirs)
 
 
 def run_server(args) -> None:
@@ -253,7 +287,7 @@ def run_server(args) -> None:
             # Use a thread for each connection to match Go's goroutines
             thread = threading.Thread(
                 target=connection_handler_thread,
-                args=(client, args.agentsDir),
+                args=(client, args.agentsDirs),
                 daemon=True
             )
             thread.start()
@@ -323,9 +357,9 @@ def main() -> None:
         help="path to the socket to listen on"
     )
     parser.add_argument(
-        "--agentsDir", 
-        default="/tmp",
-        help="directory where to look for running agents"
+        "--agentsDirs", 
+        default=default_agents_dirs(),
+        help="colon-separated list of directories where to look for running agents"
     )
     parser.epilog='''
     This script fixes agent forwarding under tmux.

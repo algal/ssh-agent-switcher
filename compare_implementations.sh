@@ -158,7 +158,7 @@ test_agent_discovery() {
   
   # Start our switcher pointing to the sockets root
   local switcher_sock="${sockets_dir}/switcher_sock"
-  $binary --socketPath "$switcher_sock" --agentsDir "$sockets_dir" 2>"$log_file" &
+  $binary --socketPath "$switcher_sock" --agentsDirs "$sockets_dir" 2>"$log_file" &
   local pid=$!
   
   # Wait for socket to appear

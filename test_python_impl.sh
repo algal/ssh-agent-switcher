@@ -66,7 +66,7 @@ ssh-agent -a "$AGENT_SOCK" >agent.env
 
 # Start our switcher pointing to the sockets root
 SWITCHER_SOCK="${SOCKETS_ROOT}/switcher_sock"
-./ssh_agent_switcher.py --socketPath "$SWITCHER_SOCK" --agentsDir "$SOCKETS_ROOT" 2>switcher.log &
+./ssh_agent_switcher.py --socketPath "$SWITCHER_SOCK" --agentsDirs "$SOCKETS_ROOT" 2>switcher.log &
 SWITCHER_PID=$!
 sleep 1
 
