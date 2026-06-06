@@ -27,8 +27,29 @@ use log::{debug, info, trace};
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::Duration;
 use std::{fs, path::PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::time::timeout;
+
+/// SSH agent protocol message numbers (see draft-miller-ssh-agent).
+const SSH_AGENTC_REQUEST_IDENTITIES: u8 = 11;
+const SSH_AGENT_IDENTITIES_ANSWER: u8 = 12;
+
+/// Maximum time to wait for an agent to answer our liveness probe.
+///
+/// A forwarded agent socket whose underlying SSH connection has died (because the client device
+/// slept, dropped off the network, or disconnected uncleanly) still accepts `connect()` but never
+/// answers.  A successful connection is therefore not enough to consider an agent usable.  We bound
+/// the probe so that such a dead socket is skipped quickly rather than stalling every client, given
+/// that connections are served sequentially.  The timeout is generous enough not to discard a live
+/// agent reachable over a slow link.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Upper bound on the identities-answer length we are willing to read while probing, to avoid
+/// trusting a bogus length from a misbehaving peer.  Real answers are far smaller than this.
+const MAX_PROBE_RESPONSE_LEN: u32 = 256 * 1024;
 
 /// Syntactic sugar to instantiate an error.
 #[macro_export]
@@ -40,6 +61,51 @@ macro_rules! error {
     ( $kind:expr, $fmt:literal $(, $args:expr)+ ) => {
         std::io::Error::new($kind, format!($fmt $(, $args)+))
     };
+}
+
+/// Verifies that the agent behind an already-connected `socket` is actually responsive.
+///
+/// Connecting to a forwarded agent socket succeeds even when the SSH connection that backs it has
+/// died, so we must confirm liveness by exchanging a real message.  We issue a `REQUEST_IDENTITIES`
+/// request and require a well-formed `IDENTITIES_ANSWER` in return.  This is a complete,
+/// side-effect-free agent transaction: the SSH agent protocol handles each request independently,
+/// so consuming one identities listing here does not disturb the requests that the real client will
+/// issue once we start proxying.  We fully drain the response so that the socket is left clean for
+/// `copy_bidirectional`.
+async fn probe_alive(socket: &mut UnixStream) -> Result<()> {
+    // A request is a uint32 length followed by that many payload bytes; here the payload is the
+    // single REQUEST_IDENTITIES message number.
+    let request = [0u8, 0, 0, 1, SSH_AGENTC_REQUEST_IDENTITIES];
+    socket
+        .write_all(&request)
+        .await
+        .map_err(|e| error!(e.kind(), "Failed to send liveness probe: {}", e))?;
+
+    let mut len_buf = [0u8; 4];
+    socket
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| error!(e.kind(), "Failed to read probe response length: {}", e))?;
+    let len = u32::from_be_bytes(len_buf);
+    if len == 0 || len > MAX_PROBE_RESPONSE_LEN {
+        return Err(error!(ErrorKind::InvalidData, "Implausible probe response length: {}", len));
+    }
+
+    // Drain the whole response so the stream is left clean for the client's own traffic.
+    let mut response = vec![0u8; len as usize];
+    socket
+        .read_exact(&mut response)
+        .await
+        .map_err(|e| error!(e.kind(), "Failed to read probe response body: {}", e))?;
+
+    if response[0] != SSH_AGENT_IDENTITIES_ANSWER {
+        return Err(error!(
+            ErrorKind::InvalidData,
+            "Unexpected probe response type: {}", response[0]
+        ));
+    }
+
+    Ok(())
 }
 
 /// Attempts to open the socket `path`.
@@ -68,11 +134,20 @@ async fn try_open(path: &Path) -> Result<UnixStream> {
         return Err(error!(ErrorKind::InvalidInput, "Path is not a socket"));
     }
 
-    let socket = UnixStream::connect(&path)
+    let mut socket = UnixStream::connect(&path)
         .await
         .map_err(|e| error!(e.kind(), "Cannot connect to socket: {}", e))?;
 
-    Ok(socket)
+    // Connecting is not sufficient: a forwarded socket left behind by a dead SSH connection accepts
+    // the connection but never answers.  Probe the agent and skip it if it does not respond in time.
+    match timeout(PROBE_TIMEOUT, probe_alive(&mut socket)).await {
+        Ok(Ok(())) => Ok(socket),
+        Ok(Err(e)) => Err(error!(e.kind(), "Agent is not responsive: {}", e)),
+        Err(_elapsed) => Err(error!(
+            ErrorKind::TimedOut,
+            "Agent did not respond to liveness probe within {:?}", PROBE_TIMEOUT
+        )),
+    }
 }
 
 /// Scans the contents of `dir`, which should point to a session directory created by sshd, looks
